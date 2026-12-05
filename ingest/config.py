@@ -36,6 +36,9 @@ class Settings:
     # Storage guards (Railway ~5GB): skip bulky JSON; prune webhook log
     store_raw_payload: bool
     webhook_events_retention_days: int
+    # After verifying Kick's signature, POST the raw webhook to these URLs too
+    # (e.g. Explosion Kick on OVH while this app keeps the Kick webhook URL).
+    webhook_forward_urls: tuple[str, ...]
 
 
 def _env(name: str, default: str = "") -> str:
@@ -68,5 +71,10 @@ def get_settings() -> Settings:
         in ("1", "true", "yes"),
         webhook_events_retention_days=int(
             _env("WEBHOOK_EVENTS_RETENTION_DAYS", "7")
+        ),
+        webhook_forward_urls=tuple(
+            url
+            for url in _env("WEBHOOK_FORWARD_URLS").replace(",", " ").split()
+            if url
         ),
     )
