@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -9,6 +10,7 @@ import sys
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
@@ -16,6 +18,16 @@ from ingest.config import get_settings
 from ingest.signature import verify_kick_signature
 from ingest.subscription_watchdog import get_subscription_watchdog
 from ingest.webhook_worker import WebhookJob, get_webhook_worker
+
+_KICK_FORWARD_HEADERS = (
+    "content-type",
+    "kick-event-message-id",
+    "kick-event-message-timestamp",
+    "kick-event-type",
+    "kick-event-version",
+    "kick-event-signature",
+    "kick-event-subscription-id",
+)
 
 # Railway treats stderr as severity=error; keep INFO on stdout.
 logging.basicConfig(
@@ -56,11 +68,37 @@ app = FastAPI(
 def health() -> dict[str, Any]:
     worker = get_webhook_worker()
     watchdog = get_subscription_watchdog()
+    settings = get_settings()
     return {
         "status": "ok",
         "worker": worker.stats,
         "watchdog": watchdog.status,
+        "forward_urls": list(settings.webhook_forward_urls),
     }
+
+
+async def _forward_webhook(urls: tuple[str, ...], body: bytes, headers: dict[str, str]) -> None:
+    """Fire-and-forget copy of a verified Kick webhook to sibling receivers."""
+    if not urls:
+        return
+    forward_headers = {
+        name: headers[name]
+        for name in _KICK_FORWARD_HEADERS
+        if headers.get(name)
+    }
+    if "content-type" not in forward_headers:
+        forward_headers["content-type"] = "application/json"
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for url in urls:
+            try:
+                response = await client.post(url, content=body, headers=forward_headers)
+                if response.is_success:
+                    logger.info("webhook forward %s -> %s", url, response.status_code)
+                else:
+                    logger.warning("webhook forward %s -> %s", url, response.status_code)
+            except Exception as exc:  # noqa: BLE001 — never fail Kick ack for fan-out
+                logger.warning("webhook forward %s failed: %s", url, exc)
 
 
 @app.post("/webhooks/kick")
@@ -115,6 +153,16 @@ async def kick_webhook(
     except queue.Full as exc:
         logger.error("Webhook queue full — rejecting %s", kick_event_message_id)
         raise HTTPException(status_code=503, detail="Ingest queue full") from exc
+
+    if settings.webhook_forward_urls:
+        # Keep Kick's ack fast; fan-out errors must not unsubscribe us.
+        asyncio.create_task(
+            _forward_webhook(
+                settings.webhook_forward_urls,
+                body,
+                {k.lower(): v for k, v in request.headers.items()},
+            )
+        )
 
     # Ack immediately so Kick does not time out / drop the subscription.
     return JSONResponse({"status": "accepted"}, status_code=200)
